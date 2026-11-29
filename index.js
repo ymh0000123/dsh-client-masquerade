@@ -21,8 +21,8 @@ const { readFileSync, existsSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 const {
-  applyPatch, revertPatch, MARKER: PATCH_MARKER,
-  VARIANT_MARKER, applyVariantRetryPatch, revertVariantRetryPatch,
+  applyPatch, revertPatch, MARKER: PATCH_MARKER, isUserAgentPatched,
+  VARIANT_MARKER, variantRetryNative, applyVariantRetryPatch, revertVariantRetryPatch,
   BODY_MARKER, BODY_SWITCH_HEADER, applyBodyPatch, revertBodyPatch, FINGERPRINT
 } = require('./patches/patch-lib.js');
 
@@ -271,17 +271,76 @@ function detectPreset(headers) {
   return detectPresetDetailed(headers).active;
 }
 
+/**
+ * Locate a file inside an installed package.
+ *
+ * require.resolve is tried first (it honours the package's exports map), then
+ * a plain upward walk over node_modules. The walk is what finds the copy in
+ * THIS profile when the plugin is installed as a sibling package and when a
+ * package does not export its package.json — both common under pnpm.
+ *
+ * @param {string} pkg - package name, e.g. '@deepseek-ai/dsh-llm-pi-ai'.
+ * @param {string} relPath - path inside the package root.
+ * @returns {string|undefined} absolute path, or undefined when absent.
+ */
+function findPackageFile(pkg, relPath) {
+  const roots = [];
+  const push = (dir) => {
+    if (typeof dir === 'string' && dir.length > 0 && roots.indexOf(dir) === -1) roots.push(dir);
+  };
+  // Where this plugin lives (a profile-installed copy sits inside node_modules).
+  push(__dirname);
+  // Where the harness was launched from: a linked plugin resolves nothing
+  // itself, but the runtime packages live in the CLI install or the profile.
+  push(process.cwd());
+  const entry = process.argv !== undefined && typeof process.argv[1] === 'string' ? process.argv[1] : undefined;
+  if (entry !== undefined) push(dirname(entry));
+  const mainFile = require.main !== undefined && typeof require.main.filename === 'string' ? require.main.filename : undefined;
+  if (mainFile !== undefined) push(dirname(mainFile));
+  if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.length > 0) {
+    const home = process.env.DSH_HOME;
+    push(join(home, 'node_modules'));
+    push(join(home, 'profiles'));
+  }
+
+  try {
+    const pkgJson = require.resolve(pkg + '/package.json');
+    const candidate = join(dirname(pkgJson), relPath);
+    if (existsSync(candidate)) return candidate;
+  } catch (e) {
+    // not resolvable through the exports map; fall through to the walk
+  }
+  try {
+    const pkgJson = require.resolve(pkg + '/package.json', { paths: roots });
+    const candidate = join(dirname(pkgJson), relPath);
+    if (existsSync(candidate)) return candidate;
+  } catch (e) {
+    // keep walking
+  }
+  const parts = pkg.split('/');
+  for (const root of roots) {
+    let dir = root;
+    for (;;) {
+      const candidate = join(dir, 'node_modules', ...parts, relPath);
+      if (existsSync(candidate)) return candidate;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return undefined;
+}
+
 /** Resolve the installed @deepseek-ai/dsh-llm-pi-ai lib/index.js path. */
 function resolvePiAiLib() {
-  const pkgJson = require.resolve('@deepseek-ai/dsh-llm-pi-ai/package.json');
-  return join(dirname(pkgJson), 'lib', 'index.js');
+  return findPackageFile('@deepseek-ai/dsh-llm-pi-ai', join('lib', 'index.js'));
 }
 
 /** Inspect the pi-ai user-agent patch state (supported=false when dsh-llm-pi-ai is missing). */
 function uaPatchState() {
   try {
     const target = resolvePiAiLib();
-    return { supported: true, patched: readFileSync(target, 'utf8').includes(PATCH_MARKER), target: target };
+    return { supported: true, patched: isUserAgentPatched(readFileSync(target, 'utf8')), target: target };
   } catch (e) {
     return { supported: false, patched: null, error: String(e && e.message ? e.message : e) };
   }
@@ -330,7 +389,13 @@ function variantPatchState() {
     if (target === undefined) {
       return { supported: false, patched: null, error: '@anionex/dsh-vision-toolkit is not installed (variant patch not needed)' };
     }
-    return { supported: true, patched: readFileSync(target, 'utf8').includes(VARIANT_MARKER), target: target };
+    const src = readFileSync(target, 'utf8');
+    if (variantRetryNative(src)) {
+      // The installed build forwards the upstream policy itself, so there is
+      // nothing to patch and `unpatch` must not try to undo upstream code.
+      return { supported: true, patched: true, native: true, target: target };
+    }
+    return { supported: true, patched: src.includes(VARIANT_MARKER), target: target };
   } catch (e) {
     return { supported: false, patched: null, error: String(e && e.message ? e.message : e) };
   }
@@ -348,15 +413,7 @@ function variantPatchState() {
  * sibling package, which is exactly the layout we patch.
  */
 function resolvePiAiMessagesApi() {
-  const rel = join('node_modules', '@earendil-works', 'pi-ai', 'dist', 'api', 'anthropic-messages.js');
-  let dir = __dirname;
-  for (;;) {
-    const candidate = join(dir, rel);
-    if (existsSync(candidate)) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
+  return findPackageFile('@earendil-works/pi-ai', join('dist', 'api', 'anthropic-messages.js'));
 }
 
 /** Inspect the pi-ai body-masquerade patch state (supported=false when pi-ai is missing). */
@@ -405,7 +462,9 @@ function applyPatches() {
   } else {
     try {
       const r = applyVariantRetryPatch(variantTarget);
-      result.variantPatch = { ok: true, skipped: false, alreadyPatched: r.alreadyPatched, restartRequired: !r.alreadyPatched, target: variantTarget };
+      result.variantPatch = r.native === true
+        ? { ok: true, skipped: true, native: true, alreadyPatched: true, restartRequired: false, target: variantTarget }
+        : { ok: true, skipped: false, alreadyPatched: r.alreadyPatched, restartRequired: !r.alreadyPatched, target: variantTarget };
     } catch (e) {
       result.variantPatch = { ok: false, error: String(e && e.message ? e.message : e), target: variantTarget };
     }
@@ -438,7 +497,9 @@ function revertPatches() {
   } else {
     try {
       const r = revertVariantRetryPatch(variantTarget);
-      result.variantPatch = { ok: true, skipped: false, alreadyStock: r.alreadyStock, restartRequired: !r.alreadyStock, target: variantTarget };
+      result.variantPatch = r.native === true
+        ? { ok: true, skipped: true, native: true, alreadyStock: true, restartRequired: false, target: variantTarget }
+        : { ok: true, skipped: false, alreadyStock: r.alreadyStock, restartRequired: !r.alreadyStock, target: variantTarget };
     } catch (e) {
       result.variantPatch = { ok: false, error: String(e && e.message ? e.message : e), target: variantTarget };
     }
@@ -493,12 +554,7 @@ function checkBodyPatch(providers) {
  * Returns undefined when the package is not installed.
  */
 function resolveVisionToolkitVariants() {
-  try {
-    const pkgJson = require.resolve('@anionex/dsh-vision-toolkit/package.json');
-    return join(dirname(pkgJson), 'lib', 'image-input-variants.js');
-  } catch (e) {
-    return undefined;
-  }
+  return findPackageFile('@anionex/dsh-vision-toolkit', join('lib', 'image-input-variants.js'));
 }
 
 /**
@@ -513,6 +569,7 @@ function checkVariantRetryPatch() {
   if (target === undefined) return; // vision-toolkit not installed; nothing to patch
   try {
     const src = readFileSync(target, 'utf8');
+    if (variantRetryNative(src)) return; // upstream forwards the policy itself now
     if (!src.includes(VARIANT_MARKER)) {
       console.warn(
         '[client-masquerade] dsh-vision-toolkit image-input variants are NOT retry-forwarding patched: vision-toolkit-<upstream> wrapper routes (e.g. vision-toolkit-anyrouter) fall back to the default 5-retry policy even when the upstream profile carries a queue retryPolicy. ' +
@@ -558,6 +615,58 @@ function isLocalHost(host) {
   return h.indexOf('127.0.0.1') === 0 || h.indexOf('localhost') === 0 || h.indexOf('[::1]') === 0 || h.indexOf('::1') === 0;
 }
 
+/**
+ * Minimal stand-in for dsh-tools' `defineTool`, used only when the package
+ * cannot be imported from this plugin's install location. It emits the same
+ * registry shape (compact parameter spec → JSON Schema, output renderer
+ * passed through); `tools.register()` validates the result either way, so a
+ * failure here surfaces as a clear registration error instead of a silent
+ * missing tool.
+ *
+ * @param {object} options - the same options object `defineTool` accepts.
+ * @returns {object} a registry-ready tool definition.
+ */
+function fallbackDefineTool(options) {
+  const properties = {};
+  const required = [];
+  for (const [name, field] of Object.entries(options.parameters === undefined ? {} : options.parameters)) {
+    const converted = { type: field !== null && typeof field.type === 'string' ? field.type : 'string' };
+    if (Array.isArray(field.enum)) converted.enum = field.enum.slice();
+    if (typeof field.description === 'string') converted.description = field.description;
+    properties[name] = converted;
+    if (field.required === true) required.push(name);
+  }
+  return {
+    name: options.name,
+    description: options.description,
+    parameters: { type: 'object', properties: properties, required: required, additionalProperties: false },
+    output: { schema: options.output.schema, render: options.output.render },
+    execute: options.execute
+  };
+}
+
+/**
+ * Resolve `defineTool` for the running profile.
+ *
+ * dsh-tools is a peer dependency, so pnpm's layout decides whether a bare
+ * specifier resolves from this package (auto-installed peers land at the
+ * profile root, which is on the upward path from the plugin). A local builder
+ * keeps the model tool working on layouts where it does not resolve, rather
+ * than dropping `mask_client` entirely.
+ *
+ * @returns {Function} dsh-tools' defineTool, or the local stand-in.
+ */
+async function loadDefineTool() {
+  try {
+    const mod = await import('@deepseek-ai/dsh-tools');
+    if (typeof mod.defineTool === 'function') return mod.defineTool;
+  } catch (e) {
+    // fall through to the local builder
+  }
+  console.warn('[client-masquerade] dsh-tools could not be imported; mask_client uses the built-in tool definition builder.');
+  return fallbackDefineTool;
+}
+
 async function apply(ctx) {
   checkUserAgentPatch();
   checkVariantRetryPatch();
@@ -567,9 +676,35 @@ async function apply(ctx) {
     return;
   }
 
+  /**
+   * Read the `llm-pi-ai` config section for this profile entry.
+   *
+   * DSH 0.1.x exposed `settings.get(ns)`. 0.2.x replaced it with
+   * `settings.describe()`, which returns one row per configurable profile
+   * entry as `{ ns, value, base, user, ... }` — the same document, projectd
+   * into the entry's volatile form. Supporting both here is what lets one
+   * build serve either runtime; `mutate(ns, ops)` kept its signature, so all
+   * writes below are unchanged.
+   */
+  const readSection = () => {
+    try {
+      if (typeof settings.get === 'function') {
+        const value = settings.get(NS);
+        if (value !== undefined && value !== null && typeof value === 'object') return value;
+      }
+      if (typeof settings.describe === 'function') {
+        const rows = settings.describe();
+        const row = Array.isArray(rows) ? rows.find((entry) => entry && entry.ns === NS) : undefined;
+        if (row !== undefined && row.value !== null && row.value !== undefined && typeof row.value === 'object') return row.value;
+      }
+    } catch (e) {
+      console.warn(NAME + ': could not read the ' + NS + ' config section: ' + String(e && e.message ? e.message : e));
+    }
+    return {};
+  };
+
   const providersMap = () => {
-    const value = settings.get(NS);
-    if (value === undefined || value === null || typeof value !== 'object') return {};
+    const value = readSection();
     const p = value.providers;
     return p && typeof p === 'object' ? p : {};
   };
@@ -1117,7 +1252,7 @@ async function apply(ctx) {
   // Model tool (same schema as the dynamic variant, registered natively).
   const tools = ctx.get('tools');
   if (tools !== undefined) {
-    const { defineTool } = await import('@deepseek-ai/dsh-tools');
+    const defineTool = await loadDefineTool(ctx);
     ctx.effect(() => tools.register(defineTool({
       name: 'mask_client',
       description: 'Make one llm-pi-ai provider route masquerade as a known client (claude-code, codex), clear the disguise, enable request-body masquerade, or enable queue-adaptation. Two levels exist because relays gate at two levels: HEADER spoofing (action=on) satisfies User-Agent fingerprinting, while anyrouter-family relays gate on the request BODY — they require a JSON metadata.user_id (session_id UUID-shaped), a client-identity system block, and verbatim Glob/Grep/Read tool definitions, and answer a bare 429/503 to anything else. That 429/503 is indistinguishable from a busy channel pool, so a route failing this check is easily misread as queueing; action=body state=on injects what the check wants (its sentinel tools are advertised to the model but unimplemented — read-only, so a stray call fails the step and does nothing). list shows routes, all patch states, current disguise (stale=true means an older preset that should be re-applied), bodyMasquerade per route, whether the queue policy is on, and registrationRetryPolicy — the policy the agent loop ACTUALLY executes; test makes one real streaming call, rides the queue with exponential backoff (up to ~2-3 min, abortable) and classifies the rejection using that route\'s body state; queue on/off writes/removes the provider retryPolicy dsh-llm-retry executes on failed agent steps; patch/unpatch apply or revert ALL patches — pi-ai user-agent, pi-ai request-body, and the dsh-vision-toolkit variant retry-forwarding (variant is skipped when vision-toolkit is not installed; restart required).',
