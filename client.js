@@ -269,7 +269,9 @@ window.__ModuleLoader__.load({
 		}).then((res) => res.json());
 
 		function apply(ctx) {
-			const slots = ctx.get('slots');
+			// 0.2.x exposes injected services as context properties (`ctx.slots`),
+			// 0.1.x only through get(); both resolve to the same instance.
+			const slots = ctx.slots !== undefined ? ctx.slots : ctx.get('slots');
 			if (slots === undefined) return;
 			const locale = ctx.get('locale');
 
@@ -707,6 +709,10 @@ window.__ModuleLoader__.load({
 
 		exports.name = NAME;
 		exports.apply = apply;
+		// 0.2.x withholds the context properties (`ctx.slots`, `ctx.locale`) until
+		// the entry's declared services are ready, so apply() must be ordered
+		// behind them. 0.1.x ignores this list.
+		exports.inject = ['slots', 'locale'];
 		return module.exports;
 	}
 });
