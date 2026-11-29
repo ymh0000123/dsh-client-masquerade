@@ -10,6 +10,11 @@
  * with 401 UNAUTHENTICATED. The patched version preserves an explicitly
  * configured profile `user-agent` on the wire and keeps the attribution
  * User-Agent only as the default when none is configured.
+ *
+ * DSH 0.2.x rewrote requestHeaders() entirely: attribution is now applied to a
+ * Headers instance, in two places (the request path and model discovery), and
+ * the profile `user-agent` is overwritten there. UA_PATCHES below carries one
+ * entry per runtime shape, so this file serves both.
  */
 const { readFileSync, writeFileSync, unlinkSync } = require('node:fs');
 
@@ -98,43 +103,90 @@ const NEW_LEGACY = [
   '}'
 ].join('\n');
 
+// ---------------------------------------------------------------------------
+// dsh-llm-pi-ai 0.2.x: requestHeaders() was rewritten and attribution is no
+// longer merged into a plain object at the end of requestHeaders — it is
+// applied to a Headers instance, in TWO places (the per-request path and the
+// model-discovery path), with the exact same source line. The stock loop
+// therefore overwrites any configured profile `user-agent` in both paths.
+//
+// The 0.2.x patch is source-line based and intentionally narrow: it keeps
+// attribution as the default and lets a configured User-Agent survive,
+// without changing the signature, the `prepareHeaders` waterfall, or the
+// error wrapping that the current adapter relies on. Applying it to both
+// occurrences means model discovery (`fetch models`) also keeps the disguise,
+// which matters because some relays gate that endpoint on the same header.
+// ---------------------------------------------------------------------------
+
+/** Freeze the 0.2.x anchor text (two tabs of indentation, two occurrences). */
+const OLD_UNIFIED = '\t\tfor (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);';
+
+const NEW_UNIFIED = [
+  '\t\t// dsh-client-masquerade: a profile-configured `user-agent` wins over the',
+  '\t\t// attribution header; attribution remains the default when none is set.',
+  '\t\tfor (const [name, value] of Object.entries(attributionHeaders())) {',
+  '\t\t\tif (name.toLowerCase() === \'user-agent\' && headers.has(\'user-agent\')) continue;',
+  '\t\t\theaders.set(name, value);',
+  '\t\t}'
+].join('\n');
+
 /** Marker comment the patched file contains; also used to detect the patch state. */
 const MARKER = 'An explicitly configured profile `user-agent` is preserved';
+/** Marker for the 0.2.x shape (no requestHeaders block to match on). */
+const MARKER_UNIFIED = 'dsh-client-masquerade: a profile-configured `user-agent` wins over the';
+
+/**
+ * Every supported stock→patched transformation, newest runtime first. A target
+ * file carries exactly one of these shapes; `apply` walks the list until one
+ * matches, so the same plugin serves 0.1.x and 0.2.x installs.
+ */
+const UA_PATCHES = [
+  { runtime: '0.2.x', old: OLD_UNIFIED, next: NEW_UNIFIED, marker: MARKER_UNIFIED, all: true },
+  { runtime: '0.1.x', old: OLD, next: NEW, marker: MARKER, all: false }
+];
+
+/** Whether a lib/index.js text already carries the user-agent patch (either shape). */
+function isUserAgentPatched(src) {
+  return src.includes(MARKER) || src.includes(MARKER_UNIFIED);
+}
 
 /**
  * Apply the patch to one dsh-llm-pi-ai lib/index.js file. Idempotent.
  * @param {string} target - absolute path of the installed lib/index.js.
- * @returns {{ applied: boolean, alreadyPatched: boolean }} applied=true when the file was rewritten.
- * @throws {Error} when the expected requestHeaders block is not found (version drift).
+ * @returns {{ applied: boolean, alreadyPatched: boolean, runtime?: string }} applied=true when the file was rewritten.
+ * @throws {Error} when no supported requestHeaders shape is found (version drift).
  */
 function applyPatch(target) {
   const src = readFileSync(target, 'utf8');
-  if (src.includes(MARKER)) return { applied: false, alreadyPatched: true };
-  if (!src.includes(OLD)) {
-    throw new Error(
-      'requestHeaders block not found in ' + target +
-      '; the installed dsh-llm-pi-ai may differ from the version this patch targets'
-    );
+  if (isUserAgentPatched(src)) return { applied: false, alreadyPatched: true };
+  for (const variant of UA_PATCHES) {
+    const present = variant.all ? src.split(variant.old).length - 1 : Number(src.includes(variant.old));
+    if (present === 0) continue;
+    const patched = variant.all ? src.replaceAll(variant.old, variant.next) : src.replace(variant.old, variant.next);
+    writeDetached(target, patched);
+    return { applied: true, alreadyPatched: false, runtime: variant.runtime, occurrences: present };
   }
-  writeDetached(target, src.replace(OLD, NEW));
-  return { applied: true, alreadyPatched: false };
+  throw new Error(
+    'no supported requestHeaders / attribution-header block found in ' + target +
+    '; the installed dsh-llm-pi-ai differs from the versions this patch targets (0.1.x and 0.2.x)'
+  );
 }
 
 /**
- * Revert the patch, restoring the stock requestHeaders block. Idempotent.
+ * Revert the patch, restoring the stock blocks. Idempotent.
  *
- * Recognizes both patched shapes: the current NEW block and the NEW_LEGACY
- * block older plugin versions wrote. Reverting a legacy-patched lib yields the
- * same stock result, so an upgrade never strands the user in the
- * "neither the stock nor the patched block found" dead end.
+ * Recognizes every patched shape this plugin has ever written: the 0.1.x NEW
+ * and NEW_LEGACY blocks, and the 0.2.x attribution loop. Reverting any of them
+ * yields that runtime's stock file, so an upgrade never strands the user in
+ * the "neither the stock nor a known patched block found" dead end.
  *
  * @param {string} target - absolute path of the installed lib/index.js.
  * @returns {{ reverted: boolean, alreadyStock: boolean }} reverted=true when the file was rewritten.
- * @throws {Error} when neither the stock nor a known patched block is found (version drift).
+ * @throws {Error} when neither a stock nor a known patched block is found (version drift).
  */
 function revertPatch(target) {
   const src = readFileSync(target, 'utf8');
-  if (src.includes(OLD)) return { reverted: false, alreadyStock: true };
+  if (src.includes(OLD) || src.includes(OLD_UNIFIED)) return { reverted: false, alreadyStock: true };
   if (src.includes(NEW)) {
     writeDetached(target, src.replace(NEW, OLD));
     return { reverted: true, alreadyStock: false };
@@ -143,9 +195,13 @@ function revertPatch(target) {
     writeDetached(target, src.replace(NEW_LEGACY, OLD));
     return { reverted: true, alreadyStock: false };
   }
+  if (src.includes(NEW_UNIFIED)) {
+    writeDetached(target, src.replaceAll(NEW_UNIFIED, OLD_UNIFIED));
+    return { reverted: true, alreadyStock: false };
+  }
   throw new Error(
-    'neither the stock nor a known patched requestHeaders block found in ' + target +
-    '; the installed dsh-llm-pi-ai may differ from the version this patch targets'
+    'neither the stock nor a known patched block found in ' + target +
+    '; the installed dsh-llm-pi-ai differs from the versions this patch targets (0.1.x and 0.2.x)'
   );
 }
 
@@ -173,6 +229,19 @@ function revertPatch(target) {
 /** Marker line the patched variant file contains (single line, present verbatim); also used to detect patch state. */
 const VARIANT_MARKER = '        return this.llm.providerRetryPolicy(this.upstream);';
 
+/**
+ * dsh-vision-toolkit 0.1.50+ implements the forwarding itself. It is written
+ * as `providerRetryPolicy(_provider)`, i.e. with a deliberately unused
+ * parameter, while this plugin's patch uses the plain name. Detecting that
+ * first is what keeps `patch` from reporting a false "already patched" on a
+ * build that needs nothing, and keeps `unpatch` from throwing at it.
+ */
+const VARIANT_NATIVE = [
+  '    providerRetryPolicy(_provider) {',
+  '        return this.llm.providerRetryPolicy(this.upstream);',
+  '    }'
+].join('\n');
+
 /** The stock anchor: the variant adapter's providerInfo method (stable across versions). */
 const VARIANT_ANCHOR = [
   '    providerInfo(provider) {',
@@ -196,15 +265,21 @@ const VARIANT_PATCHED = [
   '    }'
 ].join('\n');
 
+/** Whether this build already forwards the policy without help (upstream fix landed). */
+function variantRetryNative(src) {
+  return src.includes(VARIANT_NATIVE);
+}
+
 /**
  * Apply the variant retry-policy forwarding patch to one
  * dsh-vision-toolkit image-input-variants.js file. Idempotent.
  * @param {string} target - absolute path of the installed image-input-variants.js.
- * @returns {{ applied: boolean, alreadyPatched: boolean }}
+ * @returns {{ applied: boolean, alreadyPatched: boolean, native?: boolean }}
  * @throws {Error} when the providerInfo anchor is not found (version drift).
  */
 function applyVariantRetryPatch(target) {
   const src = readFileSync(target, 'utf8');
+  if (variantRetryNative(src)) return { applied: false, alreadyPatched: false, native: true, skipped: true };
   if (src.includes(VARIANT_MARKER)) return { applied: false, alreadyPatched: true };
   if (!src.includes(VARIANT_ANCHOR)) {
     throw new Error(
@@ -218,12 +293,15 @@ function applyVariantRetryPatch(target) {
 
 /**
  * Revert the variant retry-policy forwarding patch. Idempotent.
+ * A build that forwards natively is already what the patch would have
+ * produced, so it is reported as stock and left untouched.
  * @param {string} target - absolute path of the installed image-input-variants.js.
- * @returns {{ reverted: boolean, alreadyStock: boolean }}
+ * @returns {{ reverted: boolean, alreadyStock: boolean, native?: boolean }}
  * @throws {Error} when neither the stock nor the patched block is found (version drift).
  */
 function revertVariantRetryPatch(target) {
   const src = readFileSync(target, 'utf8');
+  if (variantRetryNative(src)) return { reverted: false, alreadyStock: true, native: true, skipped: true };
   if (!src.includes(VARIANT_MARKER)) return { reverted: false, alreadyStock: true };
   if (!src.includes(VARIANT_PATCHED)) {
     throw new Error(
@@ -359,23 +437,12 @@ const BODY_END = '// <<< dsh-client-masquerade: request-body masquerade <<<';
 const BODY_CALL_LINE = '    applyDshClientMasquerade(params, options);';
 
 /**
- * The injected block: the call site inside buildParams, then a self-contained
- * function definition after buildParams' closing brace, fenced by the markers.
+ * The injected block body: fingerprint, UUID folding, and the additive
+ * mutation. Fenced by BODY_BEGIN/BODY_END so revert never matches on content.
  * Built from the captured fingerprint module so the patch and the plugin's own
  * copy cannot drift.
  */
-const BODY_PARAMS_PATCHED = [
-  '    if (options?.toolChoice) {',
-  '        if (typeof options.toolChoice === "string") {',
-  '            params.tool_choice = { type: options.toolChoice };',
-  '        }',
-  '        else {',
-  '            params.tool_choice = options.toolChoice;',
-  '        }',
-  '    }',
-  BODY_CALL_LINE,
-  '    return params;',
-  '}',
+const MASQUERADE_BLOCK = [
   BODY_BEGIN,
   '// Captured from ' + FINGERPRINT.capturedFrom + '. Refresh when Claude Code',
   '// renames these tools — a stale fingerprint reads exactly like a busy gateway.',
@@ -481,11 +548,82 @@ const BODY_PARAMS_PATCHED = [
   BODY_END
 ].join('\n');
 
+/** pi-ai 0.x buildParams tail (returns `params` itself). */
+const BODY_TAIL_LEGACY = [
+  '    if (options?.toolChoice) {',
+  '        if (typeof options.toolChoice === "string") {',
+  '            params.tool_choice = { type: options.toolChoice };',
+  '        }',
+  '        else {',
+  '            params.tool_choice = options.toolChoice;',
+  '        }',
+  '    }'
+].join('\n');
+
+/** The patched 0.x buildParams tail: the call line inserted, block fenced after it. */
+const BODY_PARAMS_PATCHED = [
+  BODY_TAIL_LEGACY,
+  BODY_CALL_LINE,
+  '    return params;',
+  '}',
+  MASQUERADE_BLOCK
+].join('\n');
+
+/**
+ * pi-ai 1.x buildParams tail (~1.7.0). The function stopped returning `params`
+ * and now returns a bag — `{ params, hasPreferredStrictTools,
+ * providerThinkingLevel }` — with model fallbacks appended after tool_choice
+ * and the thinking level resolved from `effortMessages`. The call site is
+ * therefore placed after the fallbacks and immediately before that return, so
+ * the injected body mutation still runs on the finished params object.
+ */
+const BODY_PARAMS_ANCHOR_02 = [
+  '    if (options?.toolChoice) {',
+  '        if (typeof options.toolChoice === "string") {',
+  '            params.tool_choice = { type: options.toolChoice };',
+  '        }',
+  '        else {',
+  '            params.tool_choice = options.toolChoice;',
+  '        }',
+  '    }',
+  '    const allowedFallbackModels = model.compat?.allowedFallbackModels;',
+  '    if (allowedFallbackModels && allowedFallbackModels.length > 0) {',
+  '        params.fallbacks = allowedFallbackModels.map((fallback) => ({ model: fallback.model }));',
+  '    }',
+  '    return { params, hasPreferredStrictTools, providerThinkingLevel: effortMessages ? activeEffort : undefined };',
+  '}'
+].join('\n');
+
+const BODY_PARAMS_PATCHED_02 = [
+  '    if (options?.toolChoice) {',
+  '        if (typeof options.toolChoice === "string") {',
+  '            params.tool_choice = { type: options.toolChoice };',
+  '        }',
+  '        else {',
+  '            params.tool_choice = options.toolChoice;',
+  '        }',
+  '    }',
+  '    const allowedFallbackModels = model.compat?.allowedFallbackModels;',
+  '    if (allowedFallbackModels && allowedFallbackModels.length > 0) {',
+  '        params.fallbacks = allowedFallbackModels.map((fallback) => ({ model: fallback.model }));',
+  '    }',
+  BODY_CALL_LINE,
+  '    return { params, hasPreferredStrictTools, providerThinkingLevel: effortMessages ? activeEffort : undefined };',
+  '}',
+  MASQUERADE_BLOCK
+].join('\n');
+
 /**
  * Apply the body-masquerade patch to one pi-ai anthropic-messages.js. Idempotent.
+ *
+ * Two buildParams tails are supported because pi-ai changed its return shape:
+ * 0.x returns `params` directly, 1.x returns a bag carrying `params` plus
+ * strict-tool and thinking-level metadata. Having both anchors is what lets one
+ * plugin serve DSH 0.1.x (pi-ai 0.x) and DSH 0.2.x (pi-ai 1.7).
+ *
  * @param {string} target - absolute path of the installed dist/api/anthropic-messages.js.
- * @returns {{ applied: boolean, alreadyPatched: boolean }}
- * @throws {Error} when either anchor is missing (version drift).
+ * @returns {{ applied: boolean, alreadyPatched: boolean, runtime?: string }}
+ * @throws {Error} when no supported anchor is found (version drift).
  */
 function applyBodyPatch(target) {
   const src = readFileSync(target, 'utf8');
@@ -496,17 +634,22 @@ function applyBodyPatch(target) {
       '; the installed @earendil-works/pi-ai may differ from the version this patch targets'
     );
   }
-  if (!src.includes(BODY_PARAMS_ANCHOR)) {
-    throw new Error(
-      'buildParams tail not found in ' + target +
-      '; the installed @earendil-works/pi-ai may differ from the version this patch targets'
-    );
+  const variants = [
+    { runtime: 'pi-ai 1.x', old: BODY_PARAMS_ANCHOR_02, next: BODY_PARAMS_PATCHED_02 },
+    { runtime: 'pi-ai 0.x', old: BODY_PARAMS_ANCHOR, next: BODY_PARAMS_PATCHED }
+  ];
+  for (const variant of variants) {
+    if (!src.includes(variant.old)) continue;
+    const patched = src
+      .replace(BODY_HEADERS_ANCHOR, BODY_HEADERS_PATCHED)
+      .replace(variant.old, variant.next);
+    writeDetached(target, patched);
+    return { applied: true, alreadyPatched: false, runtime: variant.runtime };
   }
-  const patched = src
-    .replace(BODY_HEADERS_ANCHOR, BODY_HEADERS_PATCHED)
-    .replace(BODY_PARAMS_ANCHOR, BODY_PARAMS_PATCHED);
-  writeDetached(target, patched);
-  return { applied: true, alreadyPatched: false };
+  throw new Error(
+    'buildParams tail not found in ' + target +
+    '; the installed @earendil-works/pi-ai differs from the versions this patch targets (pi-ai 0.x and 1.x)'
+  );
 }
 
 /**
@@ -558,8 +701,11 @@ function revertBodyPatch(target) {
 }
 
 module.exports = {
-  OLD, NEW, NEW_LEGACY, MARKER, applyPatch, revertPatch,
-  VARIANT_MARKER, VARIANT_ANCHOR, VARIANT_PATCHED, applyVariantRetryPatch, revertVariantRetryPatch,
-  BODY_MARKER, BODY_SWITCH_HEADER, SENTINEL_NOTICE, BODY_BEGIN, BODY_END, BODY_CALL_LINE, BODY_HEADERS_ANCHOR, BODY_HEADERS_PATCHED, BODY_PARAMS_ANCHOR, BODY_PARAMS_PATCHED,
+  OLD, NEW, NEW_LEGACY, MARKER, MARKER_UNIFIED, OLD_UNIFIED, NEW_UNIFIED, UA_PATCHES, isUserAgentPatched,
+  applyPatch, revertPatch,
+  VARIANT_MARKER, VARIANT_ANCHOR, VARIANT_PATCHED, VARIANT_NATIVE, variantRetryNative,
+  applyVariantRetryPatch, revertVariantRetryPatch,
+  BODY_MARKER, BODY_SWITCH_HEADER, SENTINEL_NOTICE, BODY_BEGIN, BODY_END, BODY_CALL_LINE, BODY_HEADERS_ANCHOR, BODY_HEADERS_PATCHED,
+  BODY_PARAMS_ANCHOR, BODY_PARAMS_ANCHOR_02, BODY_PARAMS_PATCHED, BODY_PARAMS_PATCHED_02, MASQUERADE_BLOCK,
   applyBodyPatch, revertBodyPatch, FINGERPRINT
 };
