@@ -46,6 +46,7 @@
     "cordis.patch.yml",
     "patches",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
