@@ -29,7 +29,7 @@ dsh plugin --profile web add github:ymh0000123/dsh-client-masquerade
 
 这条命令会在 profile 目录里执行 `pnpm add github:ymh0000123/dsh-client-masquerade`，然后自动把包（其 `dsh.bundle.patch` 声明）并入该 profile 的插件层栈——**不需要手动改任何配置文件**。
 
-**然后应用补丁（必做）**——否则伪装头里的 `user-agent` 会被 pi-ai 适配器的归属机制剥掉并覆盖为 `deepseek-harness/...`，按 User-Agent 识别客户端的网关（agentrouter、claude-code-router 类）会拒绍请求（**401 UNAUTHENTICATED**）。最省事的方式是在设置页点 **运行时补丁 → 全部应用**（一次写入全部三个补丁），或用模型工具：
+**然后应用补丁（必做）**——否则伪装头里的 `user-agent` 会被 pi-ai 适配器的归属机制剥掉并覆盖为 `deepseek-harness/...`，按 User-Agent 识别客户端的网关（agentrouter、claude-code-router 类）会拒绝请求（**401 UNAUTHENTICATED**）。最省事的方式是在设置页点 **运行时补丁 → 全部应用**（一次写入全部三个补丁），或用模型工具：
 
 ```text
 mask_client action=patch
@@ -134,7 +134,7 @@ pi-ai 适配器（`dsh-llm-pi-ai`）的 provider 配置原生支持 `headers` �
 > `claude-code` 预设的取值来自**实测抓包**：用本地反代把真实 `claude-cli 2.1.241` 的请求拦下来，逐个头比对后写入。网关普遍按 `claude-cli` 版本号放行，所以升级插件后建议**重新点一次 Claude Code** 让预设刷新（设置页会把旧预设标为「预设已过期」）。
 > 按设计**不伪装** `x-claude-code-session-id`：它是每会话随机 UUID，写成固定值反而是更糟的指纹。
 
-> 为什么需要补丁：原生 `dsh-llm-pi-ai` 会把 profile 的 `user-agent` 剥离并强制覆盖为 `deepseek-harness/...`，导致按 User-Agent 识别客户端的网关（如 agentrouter）拒绍请求（401 UNAUTHENTICATED）。`patches/apply-pi-ai-useragent-patch.mjs` 会把安装目录里 `@deepseek-ai/dsh-llm-pi-ai/lib/index.js` 的 `requestHeaders` 改为：显式配置的 profile `user-agent` 优先上线，未配置时回落归属 User-Agent。重装/升级 `dsh-llm-pi-ai` 后需重新应用。
+> 为什么需要补丁：原生 `dsh-llm-pi-ai` 会把 profile 的 `user-agent` 剥离并强制覆盖为 `deepseek-harness/...`，导致按 User-Agent 识别客户端的网关（如 agentrouter）拒绝请求（401 UNAUTHENTICATED）。`patches/apply-pi-ai-useragent-patch.mjs` 会把安装目录里 `@deepseek-ai/dsh-llm-pi-ai/lib/index.js` 的 `requestHeaders` 改为：显式配置的 profile `user-agent` 优先上线，未配置时回落归属 User-Agent。重装/升级 `dsh-llm-pi-ai` 后需重新应用。
 
 ## 适配 DeepSeek Harness 0.2.x
 
@@ -191,10 +191,10 @@ dsh web                           # 重启后补丁生效
 
 这是本插件最容易被误判的一点，而且**误判的方向和直觉相反**。
 
-中转网关（new-api / one-api 系，anyrouter、agentrouter 等）在拒绍请求时，很多情况下只回一个裸的 **429/503 `Service Unavailable`**。这一个状态码同时对应两种完全不同的原因：
+中转网关（new-api / one-api 系，anyrouter、agentrouter 等）在拒绝请求时，很多情况下只回一个裸的 **429/503 `Service Unavailable`**。这一个状态码同时对应两种完全不同的原因：
 
 1. **上游渠道真的全忙** —— 等一等就好，重试有意义；
-2. **网关的 Claude Code 校验拒绍了你的请求体** —— 重试一万次也不会好。
+2. **网关的 Claude Code 校验拒绝了你的请求体** —— 重试一万次也不会好。
 
 两者在状态码和响应体上**完全一样**。早期版本把它一律判成「排队」，于是建议「配 15 次重试、等 7-8 分钟」——对第 2 种情况，这只是把失败拖长。
 
@@ -256,7 +256,7 @@ mask_client action=body provider=anyrouter state=off    # 关闭
 
 ## 排队适配（渠道真的忙时）
 
-确认请求体伪装已生效、仍然 429/503，才轮到排队适配。这类网关**不直接拒绍，而是排队**：上游渠道全忙时对每个请求都回 429/503，真实 Claude Code 靠带退避重试数分钟挺过去。
+确认请求体伪装已生效、仍然 429/503，才轮到排队适配。这类网关**不直接拒绝，而是排队**：上游渠道全忙时对每个请求都回 429/503，真实 Claude Code 靠带退避重试数分钟挺过去。
 
 DSH 侧已内置 `dsh-llm-retry` 插件：它在 agent 请求失败时按 **provider 的 `retryPolicy`** 决定是否重试。默认策略只重试 5 次、退避到 10s（总窗口约 30s），远不够排一个长队。本插件新增 `queue` 动作，把 provider 的 `retryPolicy` 改成排队策略：
 
